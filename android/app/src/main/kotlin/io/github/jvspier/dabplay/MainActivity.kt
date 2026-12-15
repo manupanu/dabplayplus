@@ -160,7 +160,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         app.uiVisible = false
-        if (app.settings.state.value.tunerInput == TunerInput.JANCAR) app.engine.stopBuiltIn()
         super.onStop()
     }
 

@@ -38,6 +38,8 @@ class RadioService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
 
     override fun onDestroy() {
+        // Hiding the activity doesn't stop playback; destroying the media service does release Jancar's UART and audio route.
+        (application as DabApp).engine.stopBuiltIn()
         session?.run { player.release(); release() }
         session = null
         super.onDestroy()

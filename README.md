@@ -52,12 +52,13 @@ account, tap "Become a tester" and install it from Play. No dongle needed: witho
 ### Jancar built-in DAB (this fork)
 
 For the JCAC10003/AC8227L head unit with the built-in serial tuner and Jancar DAB audio service. This integration
-has had source review only; it has not been built or tested on hardware. The separate Jancar station list, favorites
+has not been tested on hardware. The separate Jancar station list, favorites
 and last station are saved in DABplay+. Select **Settings → Tuner → Jancar**. Browse the list already in the tuner, if
 it has one, or use **Stations → Scan**. **Resume last station** tunes from the saved list without a band scan.
 Now Playing uses broadcast text and the existing station-logo cache and name lookup. Signal bars, broadcast slides,
-and app-managed traffic announcements are not available with this source. Playback stops when you leave DABplay+ so
-it releases the tuner for stock DABPro; close DABPro before using the Jancar source in DABplay+.
+and app-managed traffic announcements are not available with this source. Playback continues when you switch apps.
+The head unit still controls audio routing, including what happens when CarPlay plays audio. Switch the tuner setting
+back to USB to release the tuner before opening stock DABPro; close DABPro before switching back to Jancar.
 
 The ARMv7 serial library comes from **your unit's DABPro APK**, not this repository. Before building a Jancar APK,
 extract it into the standard Android JNI directory from the repository root:

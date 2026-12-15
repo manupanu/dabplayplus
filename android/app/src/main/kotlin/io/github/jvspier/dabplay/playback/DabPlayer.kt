@@ -55,13 +55,15 @@ class DabPlayer(
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
             Player.COMMAND_GET_CURRENT_MEDIA_ITEM, Player.COMMAND_GET_METADATA, Player.COMMAND_STOP,
         ).build()
+        // The Jancar engine reports playing only after its tune ACK; keep the media service foreground while retuning.
+        val playWhenReady = s.playing || (s.builtIn && s.tuning)
         val b = State.Builder()
             .setAvailableCommands(cmds)
-            .setPlayWhenReady(s.playing, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+            .setPlayWhenReady(playWhenReady, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
             // no signal: "buffering" tells the car's own display (and Android Auto-like UIs) that it's waiting, not stopped
             .setPlaybackState(when {
                 cur == null -> Player.STATE_IDLE
-                s.playing && (s.tuning || s.reception == Reception.LOST) -> Player.STATE_BUFFERING
+                playWhenReady && (s.tuning || s.reception == Reception.LOST) -> Player.STATE_BUFFERING
                 else -> Player.STATE_READY
             })
         if (cur != null) {

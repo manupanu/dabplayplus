@@ -96,7 +96,8 @@ dongle family is a new kind and a line there.
 Settings → Tuner selects Jancar instead of USB. The engine's built-in tuner port handles scan, tune and dynamic labels
 on a worker thread. Its Android implementation talks to UART3 and routes decoded audio through the firmware's
 `DABService`; the firmware handles audio focus. It does not claim a USB interface or send PCM to the app's decoder.
-The activity starts and stops the Jancar session. USB playback keeps its existing lifecycle.
+The activity starts the Jancar session; the foreground media service keeps playback alive when the activity is hidden.
+Destroying that service or switching inputs releases the Jancar tuner. USB playback keeps its existing lifecycle.
 
 The Jancar station database is separate because Jancar reports tuner-local list indexes, not DAB service IDs. Locally
 assigned service keys stay stable when those indexes change. The normal player state, favorites, artwork cache and
