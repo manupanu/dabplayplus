@@ -8,6 +8,7 @@ import io.github.jvspier.dabplay.data.StoredService
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -56,7 +57,57 @@ class DabEngineTest {
         await("audio") { state.value.playing && (audios.lastOrNull()?.aus ?: 0) >= 6 }
     }
 
-    @AfterTest fun stopEngines() = engines.forEach { it.detached(null) }
+    @AfterTest fun stopEngines() = engines.forEach { it.stopBuiltIn(); it.detached(null) }
+
+    @Test fun builtInScanKeepsFavouriteAndResumesAtTheNewIndexAfterRestart() {
+        val station = BuiltInService(7, "Example Radio", "Test ensemble")
+        val renumbered = station.copy(index = 2)
+        val scanCount = AtomicInteger()
+        val closes = AtomicInteger()
+        val tuneRequests = CopyOnWriteArrayList<BuiltInService>()
+        val file = Files.createTempDirectory("built-in").resolve("stations.json").toFile()
+        fun start(db: StationStore) = DabEngine(store, focus, newAudio = { error("Built-in audio belongs to the tuner") }, events = log,
+            builtInStore = db, openBuiltIn = {
+                object : BuiltInTuner {
+                    override fun storedStations() = listOf(station)
+                    override fun scan(progress: (Int, Int) -> Unit): List<BuiltInService> {
+                        scanCount.incrementAndGet()
+                        progress(100, 1)
+                        return listOf(renumbered)
+                    }
+                    override fun tune(station: BuiltInService) { tuneRequests += station }
+                    override fun pollText(timeoutMs: Int) = "Example broadcast text"
+                    override fun stop() = Unit
+                    override fun close() { closes.incrementAndGet() }
+                }
+            }).also { e ->
+                engines += e
+                e.selectBuiltIn(true)
+                e.startBuiltIn()
+            }
+
+        val db = StationStore(file)
+        val engine = start(db)
+        await("tuner-resident stations") { db.state.value.stations.isNotEmpty() }
+        val key = db.state.value.stations.single().key
+        assertTrue(db.toggleFavourite(key))
+        engine.play(key)
+        await("built-in broadcast text") { engine.state.value.nowPlaying?.raw == "Example broadcast text" }
+        engine.scan()
+        await("playing at the new tuner index") { engine.state.value.playing && engine.state.value.current?.service?.subchannel == 2 }
+        assertEquals(listOf(station, renumbered), tuneRequests.toList())
+        engine.stopBuiltIn()
+        await("first tuner released") { closes.get() == 1 }
+        db.flush()
+
+        val reloaded = StationStore(file)
+        val next = start(reloaded)
+        await("last station resumed") { next.state.value.playing }
+        assertEquals(key, next.state.value.current?.key)
+        assertEquals(listOf(key), reloaded.state.value.favourites)
+        assertEquals(listOf(station, renumbered, renumbered), tuneRequests.toList())
+        assertEquals(1, scanCount.get(), "opening the app must not run a band scan")
+    }
 
     @Test fun playsAStationEndToEnd() {
         store.applyScan(listOf(stored(0x8008, "11C", k11C, radio538)), setOf("11C"))

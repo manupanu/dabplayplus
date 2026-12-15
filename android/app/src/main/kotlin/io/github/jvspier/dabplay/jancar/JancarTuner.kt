@@ -115,29 +115,34 @@ class JancarTuner(context: Context) : BuiltInTuner {
         if (count == 0) return emptyList()
         val stations = ArrayList<BuiltInService>(count)
         for (index in 1..count) {
-            awaitStation(index)
-            val label = decoder.label(8, 16)
-            if (label.isNotEmpty()) stations.add(BuiltInService(index, label, decoder.label(24, 16)))
+            val station = readStation(index)
+            if (station.label.isNotEmpty()) stations.add(station)
         }
         return stations
     }
 
-    private fun awaitStation(index: Int) {
+    private fun readStation(index: Int): BuiltInService {
         repeat(3) {
             send(STATION, index)
             val deadline = now() + 1600
             while (readFrame(deadline)) {
-                if (decoder.type == STATION_REPLY && decoder.payloadSize >= 40 && decoder.pair(0) == index) return
+                if (decoder.type == STATION_REPLY && decoder.payloadSize >= 40 && decoder.pair(0) == index) {
+                    return BuiltInService(index, decoder.label(8, 16), decoder.label(24, 16))
+                }
             }
         }
-        throw IOException("The Jancar tuner did not return station $index")
+        throw IOException("Could not read Jancar station $index. Close DABPro or tap Scan to refresh the station list.")
     }
 
     private fun checkStationCount(count: Int) {
         if (count > 512) throw IOException("The Jancar tuner returned an invalid station count ($count)")
     }
 
-    override fun tune(index: Int) = stopOnFailure {
+    override fun tune(station: BuiltInService) = stopOnFailure {
+        val index = station.index
+        if (readStation(index) != station) {
+            throw IOException("The Jancar station list changed. Tap Scan to refresh it.")
+        }
         // The working firmware has the PCM route running before the tuner starts playing.
         val path = audio ?: JancarAudio(appContext).also {
             audio = it

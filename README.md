@@ -5,7 +5,8 @@ Big tiles, big text, few taps: made to be used while driving.
 
 **Download:** the APK is on the [Releases](https://github.com/jvspier/dabplayplus/releases) page; what changed in each
 version is in the [changelog](CHANGELOG.md). Website: [jvspier.github.io/dabplayplus](https://jvspier.github.io/dabplayplus/).
-For this fork's built-in tuner, see [Jancar setup](#jancar-built-in-dab-this-fork); the upstream releases do not include it.
+For the built-in tuner, use [this fork's Jancar releases](https://github.com/manupanu/dabplayplus/releases) and see
+[Jancar setup](#jancar-built-in-dab-this-fork). Upstream releases do not include Jancar support.
 
 **Google Play:** DABplay+ is in a closed test before it goes public, and Google wants 12 testers for 14 days. Want to
 help? Join the [tester group](https://groups.google.com/g/dabplay-testers), then open the [test page](https://play.google.com/apps/testing/io.github.jvspier.dabplay) with the same Google
@@ -52,9 +53,10 @@ account, tap "Become a tester" and install it from Play. No dongle needed: witho
 ### Jancar built-in DAB (this fork)
 
 For the JCAC10003/AC8227L head unit with the built-in serial tuner and Jancar DAB audio service. This integration
-has not been tested on hardware. The separate Jancar station list, favorites
-and last station are saved in DABplay+. Select **Settings → Tuner → Jancar**. Browse the list already in the tuner, if
-it has one, or use **Stations → Scan**. **Resume last station** tunes from the saved list without a band scan.
+has not been tested on hardware. DABplay+ saves the Jancar station list, favorites and last station separately from
+USB. Select **Settings → Tuner → Jancar**. Browse the list already in the tuner, if it has one, or use **Stations →
+Scan**. **Resume last station** tunes from the saved list without a band scan. If DABPro changed the list, scan again
+in DABplay+ to refresh it.
 Now Playing uses broadcast text and the existing station-logo cache and name lookup. Signal bars, broadcast slides,
 and app-managed traffic announcements are not available with this source. Playback continues when you switch apps.
 The head unit still controls audio routing, including what happens when CarPlay plays audio. Switch the tuner setting

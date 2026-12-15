@@ -368,7 +368,7 @@ class DabEngine(
                     status = "Tuning ${st.label}…")
             }
             try {
-                tuner.tune(st.service.subchannel)
+                tuner.tune(BuiltInService(st.service.subchannel, st.label, st.ensemble.label))
             } catch (e: IOException) {
                 worker.checkRunning()
                 report(e.message ?: "No tune confirmation. Try another station or scan again.", e)

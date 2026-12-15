@@ -35,8 +35,8 @@ interface BuiltInTuner : AutoCloseable {
     fun storedStations(): List<BuiltInService>
     /** Stop playback and scan, reporting percentage (0–100) and service count. An empty list has no usable results. */
     fun scan(progress: (Int, Int) -> Unit): List<BuiltInService>
-    /** Open the audio route and wait for confirmation. An unconfirmed tune throws [java.io.IOException]. */
-    fun tune(index: Int)
+    /** Verify the expected station at this index, open audio and wait for confirmation; throws [java.io.IOException] on failure. */
+    fun tune(station: BuiltInService)
     /** The new dynamic label, null for no update and empty to clear the label. */
     fun pollText(timeoutMs: Int): String?
     fun stop()
