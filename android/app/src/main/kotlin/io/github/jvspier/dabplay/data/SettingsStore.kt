@@ -12,6 +12,7 @@ enum class BackgroundStyle { DUSK, OCEAN, EMBER, AURORA }
 enum class LayoutVariant { BAR, PANEL }          // design 1a (mini player bar) / 1b (docked player panel)
 enum class DriverSide { LEFT, RIGHT }
 enum class ClockFormat { SYSTEM, H12, H24 }      // SYSTEM follows Android's 12/24-hour setting
+enum class TunerInput { USB, JANCAR }
 
 data class Settings(
     val display: DisplayMode = DisplayMode.AUTO,
@@ -34,6 +35,7 @@ data class Settings(
     val pureBlackAtNight: Boolean = false,
     /** The head unit's own bars hidden (on, the default) or kept, with the app fitted next to them (owner, issue #2). */
     val fullScreen: Boolean = true,
+    val tunerInput: TunerInput = TunerInput.USB,
 )
 
 /** Countries that drive on the left, so the driver sits on the right and the controls belong on the right. */
@@ -56,7 +58,8 @@ class SettingsStore(context: Context) {
             .putBoolean("downloadLogos", s.downloadLogos).putBoolean("followStation", s.followStation)
             .putString("clock", s.clock.name).putBoolean("trafficAnnouncements", s.trafficAnnouncements)
             .putBoolean("startWithCar", s.startWithCar).putString("background", s.background.name)
-            .putBoolean("pureBlackAtNight", s.pureBlackAtNight).putBoolean("fullScreen", s.fullScreen).apply()
+            .putBoolean("pureBlackAtNight", s.pureBlackAtNight).putBoolean("fullScreen", s.fullScreen)
+            .putString("tunerInput", s.tunerInput.name).apply()
     }
 
     private fun load(): Settings {
@@ -75,6 +78,7 @@ class SettingsStore(context: Context) {
             background = e("background", d.background, BackgroundStyle::valueOf),
             pureBlackAtNight = prefs.getBoolean("pureBlackAtNight", d.pureBlackAtNight),
             fullScreen = prefs.getBoolean("fullScreen", d.fullScreen),
+            tunerInput = e("tunerInput", d.tunerInput, TunerInput::valueOf),
         )
     }
 }

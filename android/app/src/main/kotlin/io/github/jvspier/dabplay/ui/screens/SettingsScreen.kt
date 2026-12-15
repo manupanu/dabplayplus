@@ -96,6 +96,7 @@ import io.github.jvspier.dabplay.data.DriverSide
 import io.github.jvspier.dabplay.data.LayoutVariant
 import io.github.jvspier.dabplay.data.Settings
 import io.github.jvspier.dabplay.data.Snapshot
+import io.github.jvspier.dabplay.data.TunerInput
 import io.github.jvspier.dabplay.logos.LogoStatus
 import io.github.jvspier.dabplay.ui.EmptyHint
 import io.github.jvspier.dabplay.ui.RadioActions
@@ -167,15 +168,21 @@ private fun SettingsList(s: Settings, db: Snapshot, a: RadioActions, compact: Bo
                     { v -> a.updateSettings { it.copy(clock = v) } }, optionWidth = segW)
             }
             Section("Favorites & radio")
+            SettingRow(PhosphorIcons.Fill.Car, Accent.green, tile, "Tuner", "USB dongle or Jancar built-in DAB") {
+                Segmented(listOf(TunerInput.USB to "USB", TunerInput.JANCAR to "Jancar"), s.tunerInput, Accent.amber, ON_AMBER,
+                    { v -> a.updateSettings { it.copy(tunerInput = v) } }, optionWidth = segW)
+            }
             SettingRow(PhosphorIcons.Fill.Heart, Accent.pink, tile, "Edit favorites", "${db.favourites.size} of ${StationStore.MAX_FAVOURITES} · or long-press a tile on Home and drag it", onClick = onEditFavourites) {
                 Icon(PhosphorIcons.Fill.CaretRight, null, tint = LocalDabColors.current.neutral400, modifier = Modifier.size(30.dp))
             }
-            SettingRow(PhosphorIcons.Fill.ArrowsClockwise, Accent.orange, tile, "Follow station", "Switch to a stronger signal of the same station") {
-                DabSwitch(s.followStation) { v -> a.updateSettings { it.copy(followStation = v) } }
-            }
-            SettingRow(PhosphorIcons.Fill.TrafficCone, Accent.amber, tile, "Traffic announcements",
-                if (s.trafficAnnouncements) "On · switches to traffic news on the same multiplex" else "Off · alarm announcements still come through") {
-                DabSwitch(s.trafficAnnouncements) { v -> a.updateSettings { it.copy(trafficAnnouncements = v) } }
+            if (s.tunerInput == TunerInput.USB) {
+                SettingRow(PhosphorIcons.Fill.ArrowsClockwise, Accent.orange, tile, "Follow station", "Switch to a stronger signal of the same station") {
+                    DabSwitch(s.followStation) { v -> a.updateSettings { it.copy(followStation = v) } }
+                }
+                SettingRow(PhosphorIcons.Fill.TrafficCone, Accent.amber, tile, "Traffic announcements",
+                    if (s.trafficAnnouncements) "On · switches to traffic news on the same multiplex" else "Off · alarm announcements still come through") {
+                    DabSwitch(s.trafficAnnouncements) { v -> a.updateSettings { it.copy(trafficAnnouncements = v) } }
+                }
             }
             // stations from a trip elsewhere pile up (a scan keeps a missed multiplex for three scans): start clean
             var confirmClear by remember { mutableStateOf(false) }

@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.view.View
 import android.widget.Toast
 import io.github.jvspier.dabplay.data.StationStore
+import io.github.jvspier.dabplay.data.TunerInput
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -22,6 +23,7 @@ import androidx.activity.SystemBarStyle
 import androidx.annotation.OptIn
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -77,24 +79,28 @@ class MainActivity : ComponentActivity() {
                     applySystemBars()
                 }
                 val s by app.engine.state.collectAsStateWithLifecycle()
-                val db by app.store.state.collectAsStateWithLifecycle()
-                // one stable instance: the lambdas read current state when called, so nothing below recomposes because of them
-                val actions = remember {
+                val stationStore = app.store
+                val db = key(stationStore) { stationStore.state.collectAsStateWithLifecycle().value }
+                val actions = remember(stationStore) {
                     val e = app.engine
                     RadioActions(
                         play = e::play,
                         togglePlay = { if (e.state.value.playing) e.pause() else e.resume() },
                         skip = e::skip,
                         toggleFavourite = { k ->
-                            if (!app.store.toggleFavourite(k))
+                            if (!stationStore.toggleFavourite(k))
                                 Toast.makeText(this, "${StationStore.MAX_FAVOURITES} favorites is the maximum: remove one first", Toast.LENGTH_LONG).show()
                         },
-                        moveFavourite = app.store::moveFavourite,
+                        moveFavourite = stationStore::moveFavourite,
                         scan = e::scan,
-                        clearRecents = app.store::clearRecents,
-                        restoreRecents = app.store::restoreRecents,
-                        clearStations = { keep -> app.store.clearStations(keep); if (e.state.value.dongle) e.scan() },
-                        updateSettings = app.settings::update,
+                        clearRecents = stationStore::clearRecents,
+                        restoreRecents = stationStore::restoreRecents,
+                        clearStations = { keep -> stationStore.clearStations(keep); if (e.state.value.dongle) e.scan() },
+                        updateSettings = { update ->
+                            val previous = app.settings.state.value.tunerInput
+                            app.updateSettings(update)
+                            if (previous == TunerInput.JANCAR && app.settings.state.value.tunerInput == TunerInput.USB) findDongle()
+                        },
                         skipAnnouncement = e::skipAnnouncement,
                         retryLogos = app.logoFetcher::retryMissing,
                         refreshLogos = app.logoFetcher::refreshAll,
@@ -146,8 +152,17 @@ class MainActivity : ComponentActivity() {
         if (hasFocus && fullScreen) applySystemBars()
     }
 
-    override fun onStart() { super.onStart(); app.uiVisible = true }
-    override fun onStop() { super.onStop(); app.uiVisible = false }
+    override fun onStart() {
+        super.onStart()
+        app.uiVisible = true
+        if (app.settings.state.value.tunerInput == TunerInput.JANCAR) app.engine.startBuiltIn()
+    }
+
+    override fun onStop() {
+        app.uiVisible = false
+        if (app.settings.state.value.tunerInput == TunerInput.JANCAR) app.engine.stopBuiltIn()
+        super.onStop()
+    }
 
     override fun onResume() {
         super.onResume()
@@ -155,6 +170,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun findDongle(ask: Boolean = true) {
+        if (app.settings.state.value.tunerInput != TunerInput.USB) return
         val dev = usb.deviceList.values.firstOrNull { usbDongleKind(it) != null } ?: return
         if (usb.hasPermission(dev)) { app.engine.attach(AndroidDongle(usb, dev)); return }
         if (!ask) return

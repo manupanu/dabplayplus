@@ -77,6 +77,12 @@ class StationStore(
         s.copy(ensembles = found.map { it.copy(lastSeen = now(), missedScans = 0) } + kept)
     }
 
+    /** Replace a tuner's complete station table, keeping the listener's favourites, recents and last station by key. */
+    fun replaceStations(found: List<StoredEnsemble>) = change { s ->
+        val seen = now()
+        s.copy(ensembles = found.map { it.copy(lastSeen = seen, missedScans = 0) }, alternatives = emptyMap())
+    }
+
     /** False (and nothing changes) when adding would go past [MAX_FAVOURITES]. */
     fun toggleFavourite(key: ServiceKey): Boolean = synchronized(lock) {
         val favs = _state.value.favourites

@@ -18,16 +18,23 @@ import io.github.jvspier.dabplay.audio.AudioPlayer
 import io.github.jvspier.dabplay.data.LogoStore
 import io.github.jvspier.dabplay.diag.Diagnostics
 import io.github.jvspier.dabplay.diag.DiagnosticsExport
+import io.github.jvspier.dabplay.data.Settings
 import io.github.jvspier.dabplay.data.SettingsStore
 import io.github.jvspier.dabplay.data.StationStore
+import io.github.jvspier.dabplay.data.TunerInput
 import io.github.jvspier.dabplay.engine.AudioFocus
 import io.github.jvspier.dabplay.engine.DabEngine
+import io.github.jvspier.dabplay.jancar.JancarTuner
 import io.github.jvspier.dabplay.logos.LogoFetcher
 import java.io.File
+import kotlinx.coroutines.flow.MutableStateFlow
 
-/** Manual DI: one engine and one station store for the whole process (UI and media service share them). */
+/** Manual DI: one process-wide engine, with a separate station store for each tuner input. */
 class DabApp : Application() {
-    lateinit var store: StationStore; private set
+    private lateinit var usbStore: StationStore
+    private lateinit var jancarStore: StationStore
+    private lateinit var activeStore: MutableStateFlow<StationStore>
+    val store: StationStore get() = activeStore.value
     lateinit var engine: DabEngine; private set
     lateinit var settings: SettingsStore; private set
     lateinit var logos: LogoStore; private set
@@ -75,15 +82,20 @@ class DabApp : Application() {
         events = Diagnostics(getExternalFilesDir("diagnostics") ?: File(filesDir, "diagnostics"))
         val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull()
         events.i("DabApp", "DABplay+ $version on ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-        store = StationStore(File(filesDir, "stations.json"), onError = { events.e("DabApp", "saving stations failed", it) })
         settings = SettingsStore(this)
-        engine = DabEngine(store, AudioFocus(getSystemService(AudioManager::class.java)),
+        usbStore = stationStore("stations.json")
+        jancarStore = stationStore("stations-jancar.json")
+        val builtIn = settings.state.value.tunerInput == TunerInput.JANCAR
+        activeStore = MutableStateFlow(if (builtIn) jancarStore else usbStore)
+        engine = DabEngine(usbStore, AudioFocus(getSystemService(AudioManager::class.java)),
             newAudio = { AudioPlayer { events.i("AudioPlayer", it) } }, events = events,
             resumeOnStart = { settings.state.value.resumeOnStart }, followStation = { settings.state.value.followStation },
             trafficAnnouncements = { settings.state.value.trafficAnnouncements },
-            usbThreadSetup = { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) })
+            usbThreadSetup = { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) },
+            builtInStore = jancarStore, openBuiltIn = { JancarTuner(this) })
+        if (builtIn) engine.selectBuiltIn(true)
         logos = LogoStore(File(filesDir, "logos"))
-        logoFetcher = LogoFetcher(this, store, logos, settings, current = { engine.state.value.current?.key }).also { it.start() }
+        logoFetcher = LogoFetcher(this, activeStore, logos, settings, current = { engine.state.value.current?.key }).also { it.start() }
         // in the app process, not an activity: the radio plays on with no screen open, and an unplug must still stop it
         ContextCompat.registerReceiver(this, object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -99,6 +111,20 @@ class DabApp : Application() {
                 events.i("DabApp", if (intent.action == Intent.ACTION_SCREEN_OFF) "screen off" else "screen on")
             }
         }, IntentFilter(Intent.ACTION_SCREEN_OFF).apply { addAction(Intent.ACTION_SCREEN_ON) }, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    private fun stationStore(name: String) = StationStore(File(filesDir, name), onError = { events.e("DabApp", "saving $name failed", it) })
+
+    /** Settings changes are made on the UI thread, as are the receiver and activity lifecycle callbacks. */
+    fun updateSettings(update: (Settings) -> Settings) {
+        val previous = settings.state.value.tunerInput
+        settings.update(update)
+        val input = settings.state.value.tunerInput
+        if (input == previous) return
+        val builtIn = input == TunerInput.JANCAR
+        activeStore.value = if (builtIn) jancarStore else usbStore
+        engine.selectBuiltIn(builtIn)
+        if (builtIn && uiVisible) engine.startBuiltIn()
     }
 
     /**
@@ -117,7 +143,7 @@ class DabApp : Application() {
                 .onFailure { events.w("DabApp", "couldn't open the app: ${it.message}") }
         }
         // as at a cold start: the last station plays again (Settings → Resume last station)
-        if (s.resumeOnStart && !engine.state.value.playing) engine.resume()
+        if (s.tunerInput == TunerInput.USB && s.resumeOnStart && !engine.state.value.playing) engine.resume()
     }
 
     private companion object {

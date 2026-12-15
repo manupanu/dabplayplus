@@ -5,6 +5,7 @@ Big tiles, big text, few taps: made to be used while driving.
 
 **Download:** the APK is on the [Releases](https://github.com/jvspier/dabplayplus/releases) page; what changed in each
 version is in the [changelog](CHANGELOG.md). Website: [jvspier.github.io/dabplayplus](https://jvspier.github.io/dabplayplus/).
+For this fork's built-in tuner, see [Jancar setup](#jancar-built-in-dab-this-fork); the upstream releases do not include it.
 
 **Google Play:** DABplay+ is in a closed test before it goes public, and Google wants 12 testers for 14 days. Want to
 help? Join the [tester group](https://groups.google.com/g/dabplay-testers), then open the [test page](https://play.google.com/apps/testing/io.github.jvspier.dabplay) with the same Google
@@ -46,7 +47,28 @@ account, tap "Become a tester" and install it from Play. No dongle needed: witho
 
 - **Android 8 (API 26) and up**, landscape. Designed on a 1280×720 head unit; also fits phones in landscape, smaller
   head units (1024×600) and larger screens.
-- **A USB DAB+ dongle** from the list below.
+- **A USB DAB+ dongle** from the list below, or the Jancar built-in tuner on this fork.
+
+### Jancar built-in DAB (this fork)
+
+For the JCAC10003/AC8227L head unit with the built-in serial tuner and Jancar DAB audio service. This integration
+has had source review only; it has not been built or tested on hardware. The separate Jancar station list, favorites
+and last station are saved in DABplay+. Select **Settings → Tuner → Jancar**. Browse the list already in the tuner, if
+it has one, or use **Stations → Scan**. **Resume last station** tunes from the saved list without a band scan.
+Now Playing uses broadcast text and the existing station-logo cache and name lookup. Signal bars, broadcast slides,
+and app-managed traffic announcements are not available with this source. Playback stops when you leave DABplay+ so
+it releases the tuner for stock DABPro; close DABPro before using the Jancar source in DABplay+.
+
+The ARMv7 serial library comes from **your unit's DABPro APK**, not this repository. Before building a Jancar APK,
+extract it into the standard Android JNI directory from the repository root:
+
+```sh
+jni=android/app/src/main/jniLibs/armeabi-v7a
+mkdir -p "$jni" && unzip -jo /path/to/DABPro.apk lib/armeabi-v7a/libDabPro.so -d "$jni"
+```
+
+A build without this file still supports USB dongles. Use the Jancar build on the 32-bit unit only; no root,
+firmware changes, or permission workarounds are needed on the reference firmware.
 
 ### Supported dongles
 

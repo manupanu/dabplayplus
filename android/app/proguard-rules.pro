@@ -6,3 +6,8 @@
 # dnsjava (RadioDNS lookups): compile-time-only references, never used at runtime
 -dontwarn lombok.Generated
 -dontwarn org.slf4j.impl.StaticLoggerBinder
+
+# libDabPro.so links to this exact JNI class and method name.
+-keep class android_serialport_api.SerialPortDevice {
+    private static native java.io.FileDescriptor open(java.lang.String, int, int);
+}

@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
@@ -46,7 +48,7 @@ data class LogoStatus(val online: Boolean = false, val running: Boolean = false,
  */
 class LogoFetcher(
     context: Context,
-    private val stations: StationStore,
+    private val stations: StateFlow<StationStore>,
     private val logos: LogoStore,
     private val settings: SettingsStore,
     private val current: () -> ServiceKey?,
@@ -65,6 +67,7 @@ class LogoFetcher(
     /** Settings → "Refresh all": look up every station again; each keeps its logo until a new one is found. */
     fun refreshAll() { scope.launch { logos.refreshAll(); requests.update { it + 1 } } }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun start() {
         cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
@@ -75,7 +78,8 @@ class LogoFetcher(
         })
         scope.launch {
             combine(online, settings.state.map { it.downloadLogos }.distinctUntilChanged(),
-                stations.state.map { s -> s.stations.map { it.key } }.distinctUntilChanged(), requests) { on, enabled, _, _ -> on && enabled }
+                stations.flatMapLatest { it.state }.map { s -> s.stations.map { it.key } }.distinctUntilChanged(),
+                requests) { on, enabled, _, _ -> on && enabled }
                 .collectLatest { go ->
                     if (!go) return@collectLatest
                     try { pass() } finally { _status.update { it.copy(running = false) } }
@@ -84,7 +88,7 @@ class LogoFetcher(
     }
 
     private suspend fun pass() = coroutineScope {
-        val snap = stations.state.value
+        val snap = stations.value.state.value
         val cur = current()
         val todo = snap.stations.filter { logos.needsLookup(it.key) }
             .sortedWith(compareBy({ it.key != cur }, { it.key !in snap.favourites }, { it.label.lowercase() }))

@@ -14,8 +14,9 @@ agreed but not built yet is marked **planned**.
   space they get; the side-panel layout falls back to the bar where the screens next to it would be under 480 dp wide.
 - **Offline first**: DAB reception needs no internet. Station logos are downloaded when online and cached; nothing
   breaks without them.
-- **Pure Kotlin, no native code**: one APK for every ABI and no GPL dependencies. AAC goes through the platform's
-  MediaCodec; MP2 through our own Layer II decoder.
+- **USB builds use no native code**: one APK for every ABI and no GPL dependencies. AAC goes through the platform's
+  MediaCodec; MP2 through our own Layer II decoder. The optional Jancar build uses its firmware's ARMv7 UART library
+  as a local build input; this repository does not include that binary.
 - Budget hardware: one cached background layer instead of four full-screen paints, a baseline profile shipped in the
   APK, decoding well under 1 % of a core (findings.md, "Performance on head-unit hardware").
 
@@ -89,6 +90,18 @@ C100 makers, issue #1) → the register-level DTR-100 driver;
 only if its init fails, the YHX high-level set. 187f:0700/0800/0802 → Siano. 1a86:5537 → Si4684. `DriverRegistry` is
 the one place that knows this (USB ids → `DongleKind` → driver); the engine sees only its `Drivers` interface, so a new
 dongle family is a new kind and a line there.
+
+## Jancar built-in tuner (fork)
+
+Settings → Tuner selects Jancar instead of USB. The engine's built-in tuner port handles scan, tune and dynamic labels
+on a worker thread. Its Android implementation talks to UART3 and routes decoded audio through the firmware's
+`DABService`; the firmware handles audio focus. It does not claim a USB interface or send PCM to the app's decoder.
+The activity starts and stops the Jancar session. USB playback keeps its existing lifecycle.
+
+The Jancar station database is separate because Jancar reports tuner-local list indexes, not DAB service IDs. Locally
+assigned service keys stay stable when those indexes change. The normal player state, favorites, artwork cache and
+Now Playing views consume the stored stations; logo lookup uses the label instead of RadioDNS. Jancar does not run
+an automatic band scan to fill an empty list: it reads the tuner-resident list, and a user can scan when needed.
 
 ## Engine ports
 `:engine` is plain Kotlin: it reaches the platform only through the interfaces in `Ports.kt`, which the app implements.

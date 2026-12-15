@@ -118,6 +118,7 @@ private fun nowLine(e: EngineState, st: Station?): Pair<String, Color> {
     val np = e.nowPlaying
     val problem = e.problem                    // a local: EngineState lives in another module (no smart cast)
     val text = when {
+        e.builtIn && !e.dongle -> e.error ?: e.status
         st == null -> "Nothing playing"
         e.unsupportedDongle -> "USB device not supported"
         !e.dongle && e.notResponding -> NOT_RESPONDING
@@ -209,7 +210,7 @@ private fun StationChip(st: Station, e: EngineState, taOn: Boolean, modifier: Mo
         StationLogo(st.label, st.key, 44.dp)
         Column(Modifier.padding(start = 12.dp)) {
             Text(st.label, color = c.text, fontSize = 20.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (!e.builtIn) Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (e.playing) SignalBars(e.signalBars, 14.dp)
                 if (taOn) TaBadge(e, Modifier.padding(start = 8.dp))
             }

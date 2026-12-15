@@ -85,6 +85,7 @@ fun HomeScreen(e: EngineState, db: Snapshot, a: RadioActions, compactTitle: Bool
         val favs = db.favouriteStations
         Box(Modifier.weight(1f).fillMaxWidth()) {
             when {
+                db.stations.isEmpty() && e.builtIn && !e.dongle -> EmptyHint(e.error ?: e.status)
                 db.stations.isEmpty() && e.unsupportedDongle -> EmptyHint(UNSUPPORTED_DONGLE)
                 db.stations.isEmpty() && !e.dongle && e.notResponding -> EmptyHint(NOT_RESPONDING)
                 db.stations.isEmpty() && !e.dongle -> EmptyHint("Connect the DAB dongle to find stations")

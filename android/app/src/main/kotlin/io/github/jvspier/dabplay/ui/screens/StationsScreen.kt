@@ -114,9 +114,20 @@ fun StationsScreen(e: EngineState, db: Snapshot, a: RadioActions, compactTitle: 
     Column(Modifier.fillMaxSize()) {
         ScreenTitle("All stations", compactTitle, extra = if (stations.isNotEmpty()) "${stations.size}" else null,
             trailing = { ScanButton(e, a) })
+        if (e.builtIn && stations.isNotEmpty()) e.error?.let { message ->
+            Text(message, color = LocalDabColors.current.error, fontSize = 17.sp, modifier = Modifier.padding(vertical = 8.dp))
+        }
         Box(Modifier.weight(1f).fillMaxWidth()) {
             if (stations.isEmpty()) {
-                EmptyHint(if (e.unsupportedDongle) UNSUPPORTED_DONGLE else if (!e.dongle && e.notResponding) NOT_RESPONDING else if (!e.dongle) "Connect the DAB dongle, then tap Scan" else if (e.scan != null) "Looking for stations…" else "Tap Scan to find stations")
+                EmptyHint(when {
+                    e.builtIn && !e.dongle -> e.error ?: e.status
+                    e.unsupportedDongle -> UNSUPPORTED_DONGLE
+                    !e.dongle && e.notResponding -> NOT_RESPONDING
+                    !e.dongle -> "Connect the DAB dongle, then tap Scan"
+                    e.scan != null -> "Looking for stations…"
+                    e.builtIn -> e.error ?: "Tap Scan to find stations"
+                    else -> "Tap Scan to find stations"
+                })
                 return@Box
             }
             val list = rememberLazyListState()

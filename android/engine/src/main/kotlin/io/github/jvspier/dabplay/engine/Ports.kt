@@ -26,6 +26,24 @@ interface OpenDongle {
     fun close()
 }
 
+/** The firmware's station index and display labels. The index is only valid for the current tuner list. */
+data class BuiltInService(val index: Int, val label: String, val ensemble: String)
+
+/** A built-in radio with its own audio route. All calls run on one interruptible engine thread. */
+interface BuiltInTuner : AutoCloseable {
+    /** Read the tuner-resident list, without starting a scan. Empty is normal. */
+    fun storedStations(): List<BuiltInService>
+    /** Stop playback and scan, reporting percentage (0–100) and service count. An empty list has no usable results. */
+    fun scan(progress: (Int, Int) -> Unit): List<BuiltInService>
+    /** Open the audio route and wait for confirmation. An unconfirmed tune throws [java.io.IOException]. */
+    fun tune(index: Int)
+    /** The new dynamic label, null for no update and empty to clear the label. */
+    fun pollText(timeoutMs: Int): String?
+    fun stop()
+    /** Stop any active playback or scan and release the tuner. */
+    override fun close()
+}
+
 /** Where decoded audio goes (the app's AudioPlayer). Fed from one thread per kind of feed; never blocks. */
 interface AudioOut {
     fun feedAac(asc: ByteArray, au: ByteArray, outputRate: Int)

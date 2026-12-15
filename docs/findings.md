@@ -3,6 +3,13 @@
 Every claim is tagged **[verified]** (seen directly) or **[hypothesis]** (inferred). Update
 this file as work progresses.
 
+## Jancar built-in tuner (fork)
+- **[verified in the standalone Jancar DAB app]** JCAC10003/AC8227L firmware uses `/dev/ttyMT3` at 9600 baud for the
+  station list, tuning and labels, and `com.jancar.services/.dab.DABService` for audio. The standalone app was installed
+  and observed tuning saved stations without rescanning.
+- **[hypothesis until hardware verification]** This fork uses the same UART commands and audio route, now feeding
+  DABplay+'s station store and Now Playing. The fork itself has no build or hardware-test result.
+
 ## Status (2026-10-15)
 - **Phase 5, Android app: 1.0.0 released** (2026-10-15) after the first run on the Dudu3. Before that it was verified
   with the real DTR-100 in the API 34 emulator (USB passthrough). What's in it: README "Features"; how it's built: `docs/architecture.md`.

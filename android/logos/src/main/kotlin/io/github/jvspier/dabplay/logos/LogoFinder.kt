@@ -41,11 +41,13 @@ class LogoFinder(private val http: Http, private val dns: DnsLookup, private val
     fun find(q: LogoQuery): FoundLogo? = (lookup(q) as? LogoResult.Found)?.logo
 
     private fun find(q: LogoQuery, net: Tracked): FoundLogo? {
-        val spi = spiService(q, net)
+        val namedOnly = q.ecc !in 0..0xFF // Jancar supplies labels, not broadcast identifiers.
+        val spi = if (namedOnly) null else spiService(q, net)
         spi?.let { pickLogo(it.logos) }?.let { fetch(net, it.url, LogoSource.RADIODNS) }?.let { return it }
 
-        val country = Countries.of(q.ecc, q.sid)
-        val rb by lazy { radioBrowser.find(q.label, country, net) }
+        val country = if (namedOnly) null else Countries.of(q.ecc, q.sid)
+        val name = if (namedOnly) q.label.removeSuffix("+").trimEnd() else q.label
+        val rb by lazy { radioBrowser.find(name, country, net) }
         val homepage = spi?.homepage ?: rb.firstNotNullOfOrNull { it.homepage }
         homepage?.let { fromWebsite(net, it) }?.let { return it }
 

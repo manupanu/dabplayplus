@@ -316,7 +316,7 @@ fun noSignalText(e: EngineState) = if (e.following != null) "No signal · search
 /** Subtitle colour: red for real problems, amber while the signal is gone (it comes back by itself). */
 @Composable
 fun statusColor(e: EngineState, normal: Color) = when {
-    e.problem != null -> LocalDabColors.current.error
+    e.problem != null || (e.builtIn && e.error != null) -> LocalDabColors.current.error
     e.playing && e.reception == Reception.LOST -> LocalDabColors.current.warn
     e.current != null && !e.dongle && !e.playing -> LocalDabColors.current.warn   // last station shown, dongle not (yet) there
     else -> normal
@@ -329,6 +329,7 @@ fun nowLines(e: EngineState): NowLines {
     val st = e.current
     val np = e.nowPlaying
     return when {
+        e.builtIn && !e.dongle -> NowLines(st?.label ?: "Jancar DAB", e.error ?: e.status)
         st == null -> NowLines("No station", "Pick a station to start")
         e.unsupportedDongle -> NowLines(st.label, "USB device not supported")
         !e.dongle && e.notResponding -> NowLines(st.label, NOT_RESPONDING)
@@ -354,7 +355,7 @@ private fun MiniPlayer(e: EngineState, a: RadioActions, open: () -> Unit) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(lines.title, color = c.text, fontSize = 24.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false))
-                if (e.current != null && e.playing) SignalBars(e.signalBars, 14.dp, Modifier.padding(start = 12.dp))
+                if (!e.builtIn && e.current != null && e.playing) SignalBars(e.signalBars, 14.dp, Modifier.padding(start = 12.dp))
             }
             lines.subtitle?.let {
                 Text(it, color = statusColor(e, c.neutral400), fontSize = 18.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -388,7 +389,7 @@ private fun PlayerPanel(e: EngineState, db: Snapshot, a: RadioActions, width: Dp
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.pressable(open)) { Artwork(e.slide, e.current?.label ?: "", e.current?.key, artW, artW * 3 / 4) }
         Spacer(Modifier.height(24.dp))
-        if (e.current != null && e.playing) SignalBars(e.signalBars, 16.dp)
+        if (!e.builtIn && e.current != null && e.playing) SignalBars(e.signalBars, 16.dp)
         Text(lines.title, color = c.text, fontSize = 30.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 8.dp))
         lines.subtitle?.let {

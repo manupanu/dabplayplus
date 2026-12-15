@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.hardware.usb.UsbManager
 import android.os.Bundle
+import io.github.jvspier.dabplay.data.TunerInput
 
 /**
  * Where Android sends "a dongle appeared" (the USB prompt's "always open" tick makes it do so at every car start).
@@ -17,6 +18,7 @@ class UsbAttachActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val app = application as DabApp
+        if (app.settings.state.value.tunerInput != TunerInput.USB) { finish(); return }
         val usb = getSystemService(UsbManager::class.java)
         val dev = usb.deviceList.values.firstOrNull { usbDongleKind(it) != null && usb.hasPermission(it) }
         when {

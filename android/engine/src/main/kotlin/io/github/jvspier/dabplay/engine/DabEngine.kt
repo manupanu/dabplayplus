@@ -28,6 +28,7 @@ import io.github.jvspier.dabplay.tuner.ModuleListener
 import io.github.jvspier.dabplay.tuner.ModuleService
 import io.github.jvspier.dabplay.tuner.ModuleTuner
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.Locale
 import io.github.jvspier.dabplay.tuner.Tuned
 import java.util.concurrent.LinkedBlockingDeque
@@ -65,12 +66,11 @@ data class EngineState(
     val unsupportedDongle: Boolean = false,
     /** The dongle is plugged in, but its last init or session failed: reconnecting (not "not connected", issue #3). */
     val notResponding: Boolean = false,
+    /** The built-in radio is selected instead of the USB dongle. [dongle] indicates the active tuner is ready. */
+    val builtIn: Boolean = false,
 )
 
-/**
- * The radio engine: one USB thread runs the dtr100 driver; commands arrive through a queue. Scans the band, plays a
- * station (retuning only when it's on another ensemble), decodes audio and PAD, and publishes [state].
- */
+/** One worker runs the selected radio, serves queued commands, and publishes playback and scan updates to [state]. */
 class DabEngine(
     private val store: StationStore,
     private val focus: Focus,
@@ -84,6 +84,8 @@ class DabEngine(
     private val drivers: Drivers = DriverRegistry,
     /** Runs first on the USB thread (the app raises its priority: the MSC reader must never fall behind). */
     private val usbThreadSetup: () -> Unit = {},
+    private val builtInStore: StationStore? = null,
+    private val openBuiltIn: (() -> BuiltInTuner)? = null,
 ) {
     // show the last-played station straight away (car start: the dongle takes a moment; or it isn't plugged in)
     private val _state = MutableStateFlow(EngineState(current = store.state.value.let { s -> s.lastPlayed?.let(s::station) }))
@@ -96,18 +98,96 @@ class DabEngine(
         data object SkipAnnouncement : Cmd
     }
 
-    private val commands = LinkedBlockingDeque<Cmd>()
-    private var thread: Thread? = null
+    private val sourceLock = Any()
+    // Replacement workers may be scheduled before the previous one finishes cleanup, but never open over it.
+    private val hardwareLock = Any()
+    @Volatile private var worker: Worker? = null
     @Volatile private var device: Dongle? = null
 
+    private inner class Worker(name: String, run: Worker.() -> Unit) {
+        val commands = LinkedBlockingDeque<Cmd>()
+        /** What the USB reconnect loop will resume after a failed session. */
+        @Volatile var pendingResume: ServiceKey? = null
+        val thread = Thread({
+            synchronized(hardwareLock) {
+                if (worker === this && !Thread.currentThread().isInterrupted) run(this)
+            }
+        }, name).apply { isDaemon = true }
+
+        fun checkRunning() {
+            if (worker !== this || Thread.currentThread().isInterrupted) throw InterruptedException()
+        }
+
+        inline fun ifCurrent(block: () -> Unit) {
+            synchronized(sourceLock) { if (worker === this) block() }
+        }
+
+        inline fun updateState(update: (EngineState) -> EngineState) = ifCurrent { _state.update(update) }
+
+        fun status(message: String) {
+            events.i(TAG, message)
+            updateState { it.copy(status = message) }
+        }
+    }
+
+    /** Select a source without opening it. Every subsequent attachment or start has its own command queue. */
+    fun selectBuiltIn(input: Boolean) {
+        synchronized(sourceLock) {
+            if (_state.value.builtIn == input) return
+            stopWorker()
+            device = null
+            playingAtDetach = null
+            focusLevel = 1f
+            _state.value = if (input) idleBuiltIn() else EngineState(current = lastStation(store))
+        }
+    }
+
+    /** Start the selected built-in radio. This is the only entry point that can open it. */
+    fun startBuiltIn() {
+        synchronized(sourceLock) {
+            if (!_state.value.builtIn || worker?.thread?.isAlive == true) return
+            val db = builtInStore
+            val open = openBuiltIn
+            if (db == null || open == null) {
+                val message = "Built-in DAB tuner unavailable"
+                _state.update { it.copy(status = message, error = message) }
+                return
+            }
+            _state.value = idleBuiltIn().copy(status = "Connecting to built-in DAB tuner…")
+            Worker("dab-built-in") { runBuiltIn(db, open) }.let { worker = it; it.thread.start() }
+        }
+    }
+
+    /** Stop and close the built-in session without changing the selected radio source. */
+    fun stopBuiltIn() {
+        synchronized(sourceLock) {
+            if (!_state.value.builtIn) return
+            stopWorker()
+            _state.value = idleBuiltIn()
+        }
+    }
+
+    private fun stopWorker() {
+        val old = worker
+        worker = null
+        old?.thread?.interrupt()
+    }
+
+    private fun idleBuiltIn() = EngineState(builtIn = true, status = "Built-in DAB tuner stopped", current = lastStation(builtInStore))
+
+    private fun lastStation(db: StationStore?) = db?.state?.value?.let { s -> s.lastPlayed?.let(s::station) }
+
     fun attach(dev: Dongle) {
-        if (thread?.isAlive == true && device?.name == dev.name) return
-        val old = thread
-        device = dev
-        old?.interrupt()
-        val resume = playingAtDetach.also { playingAtDetach = null }
-        // a quick re-plug: let the old session finish its cleanup first, so it can't undo the new one's state
-        thread = Thread({ runCatching { old?.join(3000) }; run(dev, resume) }, "dab-usb").apply { isDaemon = true; start() }
+        synchronized(sourceLock) {
+            if (_state.value.builtIn || (worker?.thread?.isAlive == true && device?.name == dev.name)) return
+            if (worker != null) {
+                stopWorker()
+                _state.update(::usbDisconnected)
+            }
+            device = dev
+            val resume = playingAtDetach.also { playingAtDetach = null }
+            Worker("dab-usb") { runUsb(dev, resume) }.let { worker = it; it.thread.start() }
+        }
     }
 
     /**
@@ -115,74 +195,251 @@ class DabEngine(
      * again when the dongle is back, without the app having to come to the front (UsbAttachActivity).
      */
     @Volatile private var playingAtDetach: ServiceKey? = null
-    /** What the reconnect loop will resume after a failed session (null once a session runs again). */
-    @Volatile private var pendingResume: ServiceKey? = null
     val wantsDongleBack: Boolean get() = playingAtDetach != null
 
     /** A USB device went away ([deviceName]); only our dongle leaving stops the engine (a USB stick or phone doesn't). */
     fun detached(deviceName: String?) {
-        if (deviceName != null && deviceName != device?.name) return
-        val s = _state.value
-        // the USB read usually fails a moment before Android reports the unplug: the session has ended by then, and
-        // what was playing is the reconnect loop's pending resume
-        playingAtDetach = if (s.playing || s.tuning) s.announcement?.returnTo ?: s.current?.key else pendingResume
-        device = null; thread?.interrupt()
-        _state.update { it.copy(unsupportedDongle = false) }
+        synchronized(sourceLock) {
+            if (_state.value.builtIn || (deviceName != null && deviceName != device?.name)) return
+            val s = _state.value
+            // USB reads may fail before Android reports the unplug: the reconnect loop then has the resume key.
+            playingAtDetach = if (s.playing || s.tuning) listenerKey(s) else worker?.pendingResume
+            device = null
+            worker?.thread?.interrupt()
+            _state.update { it.copy(unsupportedDongle = false) }
+        }
     }
-    fun scan() = commands.offer(Cmd.Scan)
-    fun play(key: ServiceKey) = commands.offer(Cmd.Play(key))
-    fun pause() = commands.offer(Cmd.Pause)
-    fun resume() { listenerKey()?.let(::play) ?: store.state.value.lastPlayed?.let(::play) }
+
+    private fun command(c: Cmd): Boolean = synchronized(sourceLock) {
+        worker?.takeIf { it.thread.isAlive }?.commands?.offer(c) == true
+    }
+
+    fun scan() = command(Cmd.Scan)
+    fun play(key: ServiceKey): Boolean = synchronized(sourceLock) {
+        _state.value.builtIn == (key.ecc == BUILT_IN_ECC) && command(Cmd.Play(key))
+    }
+    fun pause() = command(Cmd.Pause)
+
+    fun resume() {
+        synchronized(sourceLock) {
+            (listenerKey(_state.value) ?: activeStore()?.state?.value?.lastPlayed)?.let(::play)
+        }
+    }
+
+    private fun activeStore() = if (_state.value.builtIn) builtInStore else store
 
     /** The listener's station: during an announcement the one to return to, not the announcing one. */
-    private fun listenerKey() = state.value.announcement?.returnTo ?: state.value.current?.key
+    private fun listenerKey(s: EngineState) = s.announcement?.returnTo ?: s.current?.key
 
     /** Back to the listener's station now; this announcement is ignored until its cluster goes quiet. */
-    fun skipAnnouncement() = commands.offer(Cmd.SkipAnnouncement)
+    fun skipAnnouncement() = command(Cmd.SkipAnnouncement)
 
     /** Next/previous favourite (steering-wheel buttons); falls back to all stations when there are no favourites. */
     fun skip(delta: Int) {
-        val s = store.state.value
-        val list = s.favouriteStations.ifEmpty { s.stations }
-        if (list.isEmpty()) return
-        val cur = listenerKey()
-        val i = list.indexOfFirst { it.key == cur }
-        play(list[Math.floorMod((if (i < 0) -1 else i) + delta, list.size)].key)
+        synchronized(sourceLock) {
+            val s = activeStore()?.state?.value ?: return
+            val list = s.favouriteStations.ifEmpty { s.stations }
+            if (list.isEmpty()) return
+            val cur = listenerKey(_state.value)
+            val i = list.indexOfFirst { it.key == cur }
+            play(list[Math.floorMod((if (i < 0) -1 else i) + delta, list.size)].key)
+        }
     }
 
-    private fun status(s: String) { events.i(TAG, s); _state.update { it.copy(status = s) } }
+    private fun Worker.runBuiltIn(db: StationStore, open: () -> BuiltInTuner) {
+        var tuner: BuiltInTuner? = null
+        try {
+            val radio = open()
+            tuner = radio
+            checkRunning()
+            events.i(TAG, "Built-in DAB tuner ready")
+            updateState { it.copy(dongle = true, status = "Built-in DAB tuner ready") }
+            BuiltInSession(this, db, radio).run()
+        } catch (_: InterruptedException) {
+            events.i(TAG, "Built-in DAB tuner stopped")
+        } catch (e: Exception) {
+            val message = "Built-in DAB tuner error: ${e.message ?: e.javaClass.simpleName}"
+            events.e(TAG, message, e)
+            updateState { it.copy(dongle = false, scan = null, playing = false, tuning = false, nowPlaying = null,
+                status = message, error = message, problem = message) }
+        } finally {
+            val interrupted = Thread.interrupted()
+            try {
+                tuner?.close()
+            } catch (e: Exception) {
+                val message = "Could not close built-in DAB tuner"
+                events.w(TAG, message, e)
+                updateState { if (it.error == null) it.copy(status = message, error = message) else it }
+            } finally {
+                updateState { it.copy(dongle = false, scan = null, playing = false, tuning = false, nowPlaying = null) }
+                if (interrupted) Thread.currentThread().interrupt()
+            }
+        }
+    }
+
+    private inner class BuiltInSession(
+        private val worker: Worker,
+        private val db: StationStore,
+        private val tuner: BuiltInTuner,
+    ) {
+        private var playing: Station? = null
+
+        fun run() {
+            val commands = worker.commands
+            if (db.state.value.ensembles.isEmpty() && commands.peek() != Cmd.Scan) restoreStations()
+            worker.checkRunning()
+            if (commands.isEmpty() && resumeOnStart()) lastStation(db)?.key?.let(::tune)
+            while (true) {
+                worker.checkRunning()
+                val st = playing
+                when (val c = if (st == null) commands.take() else commands.poll(BUILT_IN_POLL_MS.toLong(), TimeUnit.MILLISECONDS)) {
+                    Cmd.Scan -> scan()
+                    is Cmd.Play -> tune(c.key)
+                    Cmd.Pause -> if (st != null) {
+                        tuner.stop()
+                        playing = null
+                        worker.updateState { it.copy(playing = false, nowPlaying = null, status = "Paused") }
+                    }
+                    Cmd.SkipAnnouncement -> Unit
+                    null -> if (st != null) tuner.pollText(BUILT_IN_POLL_MS)?.let { worker.showText(it, st) }
+                }
+            }
+        }
+
+        private fun restoreStations() {
+            worker.status("Reading stations from the built-in tuner…")
+            val list = try {
+                tuner.storedStations()
+            } catch (e: IOException) {
+                worker.checkRunning()
+                report("Couldn't read the built-in tuner's stations. Tap Scan to find stations.", e)
+                return
+            }
+            worker.checkRunning()
+            if (list.isEmpty()) worker.status("No saved stations. Tap Scan to find stations.")
+            else {
+                val found = builtInEnsembles(list)
+                worker.ifCurrent {
+                    db.replaceStations(found)
+                    _state.update { it.copy(current = lastStation(db), status = "Loaded ${list.size} stations from the built-in tuner") }
+                }
+            }
+        }
+
+        private fun scan() {
+            val resume = playing?.key
+            playing = null
+            worker.updateState {
+                it.copy(playing = false, tuning = false, nowPlaying = null, problem = null, error = null,
+                    status = "Scanning with built-in DAB tuner…", scan = ScanProgress("0 %", 0, 100, 0, 0))
+            }
+            val list = try {
+                tuner.scan { progress, count -> worker.updateState { it.copy(scan = ScanProgress("$progress %", progress, 100, 0, count)) } }
+            } catch (e: IOException) {
+                worker.checkRunning()
+                report("Scan did not complete. Saved stations kept.", e)
+                return
+            }
+            worker.checkRunning()
+            if (list.isEmpty()) {
+                report("No stations found. Saved stations kept.")
+                return
+            }
+            val found = builtInEnsembles(list)
+            val count = found.sumOf { it.services.size }
+            events.i(TAG, "Built-in DAB scan complete: $count stations")
+            worker.ifCurrent {
+                db.replaceStations(found)
+                val snapshot = db.state.value
+                _state.update { s ->
+                    s.copy(current = s.current?.key?.let(snapshot::station), scan = null, status = "Scan done: $count stations")
+                }
+            }
+            worker.checkRunning()
+            if (resume != null && worker.commands.isEmpty() && db.state.value.station(resume) != null) tune(resume)
+        }
+
+        private fun tune(key: ServiceKey) {
+            worker.checkRunning()
+            val st = db.state.value.station(key) ?: return worker.status("Station not found. Tap Scan to find stations.")
+            playing = null
+            worker.updateState {
+                it.copy(current = st, playing = false, tuning = true, nowPlaying = null, problem = null, error = null,
+                    status = "Tuning ${st.label}…")
+            }
+            try {
+                tuner.tune(st.service.subchannel)
+            } catch (e: IOException) {
+                worker.checkRunning()
+                report(e.message ?: "No tune confirmation. Try another station or scan again.", e)
+                return
+            }
+            worker.checkRunning()
+            events.i(TAG, "Built-in DAB tune confirmed: ${st.label} (${st.service.subchannel})")
+            worker.ifCurrent {
+                playing = st
+                db.played(key)
+                _state.update { it.copy(playing = true, tuning = false, status = "Playing ${st.label}") }
+            }
+        }
+
+        private fun report(message: String, e: IOException? = null) {
+            events.w(TAG, message, e)
+            worker.updateState { it.copy(scan = null, tuning = false, status = message, problem = message, error = message) }
+        }
+    }
+
+    private fun builtInEnsembles(list: List<BuiltInService>): List<StoredEnsemble> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        fun add(bytes: ByteArray) {
+            for (shift in 24 downTo 0 step 8) digest.update((bytes.size ushr shift).toByte())
+            digest.update(bytes)
+        }
+        return list.groupBy { it.ensemble }.entries.mapIndexed { i, (ensemble, services) ->
+            val ensembleBytes = ensemble.toByteArray()
+            val stations = services.distinctBy { it.label }.map { service ->
+                add(service.label.toByteArray())
+                add(ensembleBytes)
+                val hash = digest.digest()
+                var sid = 0L
+                for (j in 0 until Long.SIZE_BYTES) sid = (sid shl 8) or (hash[j].toLong() and 0xffL)
+                StoredService(ServiceKey(BUILT_IN_ECC, sid and Long.MAX_VALUE), service.label, service.index, 0, -1)
+            }
+            StoredEnsemble(i, "", 0, ensemble, 0, 0, stations)
+        }
+    }
 
     /**
      * The USB thread. A USB or driver error (a timeout on a voltage dip while cranking, a stale reply) doesn't end it:
      * it reconnects with the same init sequence as at startup, backing off 0.5 s → 8 s, and carries on with the
-     * station that was playing. It ends only when the dongle is detached (or another attach replaces it).
+     * station that was playing. It ends on detach, replacement, or a switch to the built-in tuner.
      */
-    private fun run(dev: Dongle, resumeFirst: ServiceKey? = null) {
+    private fun Worker.runUsb(dev: Dongle, resumeFirst: ServiceKey?) {
         // the MSC reader must never fall behind the dongle (its buffer overflows: audible skips)
         runCatching { usbThreadSetup() }
         commands.clear()                                     // buttons pressed while there was no dongle: don't replay
         events.i(TAG, "USB device: ${dev.details}")
         var failures = 0
         var resume: ServiceKey? = resumeFirst
-        while (device?.name == dev.name && !Thread.currentThread().isInterrupted) {
+        while (worker === this && device?.name == dev.name && !Thread.currentThread().isInterrupted) {
             val failed = session(dev, resume) ?: break          // null: stopped on purpose
             // a session that never got the dongle ready (pendingResume still set) can't know what played before: keep it
             resume = failed.resume ?: pendingResume
             pendingResume = resume
             failures++
             val wait = minOf(timings.reconnectMaxMs, timings.reconnectBaseMs shl minOf(failures - 1, 4))
-            _state.update { it.copy(notResponding = true) }
+            updateState { it.copy(notResponding = true) }
             status("Dongle error, reconnecting in ${"%.1f".format(wait / 1000.0)} s")
             try { Thread.sleep(wait) } catch (_: InterruptedException) { break }
         }
-        _state.update { it.copy(notResponding = false) }
+        updateState { it.copy(notResponding = false) }
         runCatching { focus.abandon() }
     }
 
     private class Failure(val resume: ServiceKey?)
 
     /** One connection: open, init, serve commands. Null when stopped on purpose, else what to resume after reconnecting. */
-    private fun session(dev: Dongle, resume: ServiceKey?): Failure? {
+    private fun Worker.session(dev: Dongle, resume: ServiceKey?): Failure? {
         var conn: OpenDongle? = null
         var radio: RadioSession? = null
         val player = newAudio()
@@ -191,10 +448,11 @@ class DabEngine(
             conn = dev.open()                                   // also checks a shared USB id's manufacturer
             val transport = conn.transport
             val log: (String) -> Unit = { events.i(TAG, it) }
-            val r: RadioSession = drivers.rawTuner(kind, transport, log)?.let { Session(it, player) }
-                ?: ModuleSession({ listener -> drivers.moduleTuner(kind, transport, listener, log) ?: error("no driver for $kind") }, player)
+            val r: RadioSession = drivers.rawTuner(kind, transport, log)?.let { Session(this, it, player) }
+                ?: ModuleSession(this, { listener -> drivers.moduleTuner(kind, transport, listener, log) ?: error("no driver for $kind") }, player)
             radio = r
-            _state.update { it.copy(dongle = true, error = null, unsupportedDongle = false, notResponding = false) }
+            checkRunning()
+            updateState { it.copy(dongle = true, error = null, unsupportedDongle = false, notResponding = false) }
             pendingResume = null                                 // handed to this session (queued below)
             status("Dongle ready (${r.description})")
             when {
@@ -215,50 +473,51 @@ class DabEngine(
             return null
         } catch (e: UnsupportedDongle) {
             events.w(TAG, "not a dongle we can use: ${e.message}")
-            _state.update { it.copy(unsupportedDongle = true, error = e.message) }
+            updateState { it.copy(unsupportedDongle = true, error = e.message) }
             return null                                          // trying again won't change what it is
         } catch (e: Exception) {
             events.e(TAG, "engine error", e)
             val s = _state.value
-            _state.update { it.copy(error = e.message) }
-            return Failure(if (s.playing || s.tuning) (s.announcement?.returnTo ?: s.current?.key) else null)
+            updateState { it.copy(error = e.message) }
+            return Failure(if (s.playing || s.tuning) listenerKey(s) else null)
         } finally {
             // a detach interrupts this thread; the flag would make the cleanup's join throw, so park it meanwhile
             val interrupted = Thread.interrupted()
             runCatching { radio?.close() }
             runCatching { player.release() }
             runCatching { conn?.close() }
-            _state.update {
-                it.copy(dongle = false, playing = false, scan = null, tuning = false, following = null, reception = Reception.GOOD,
-                    announcement = null, taSupported = false, signalBars = 0,
-                    current = it.announcement?.returnTo?.let(store.state.value::station) ?: it.current)
-            }
+            updateState(::usbDisconnected)
             if (interrupted) Thread.currentThread().interrupt()
         }
     }
 
-    /** Everything that runs on the USB thread. */
+    private fun usbDisconnected(s: EngineState) = s.copy(
+        dongle = false, playing = false, scan = null, tuning = false, following = null, reception = Reception.GOOD,
+        announcement = null, taSupported = false, signalBars = 0,
+        current = s.announcement?.returnTo?.let(store.state.value::station) ?: s.current,
+    )
+
     /** Dynamic label text for [st]: control codes (line breaks, end-of-headline) become spaces; blank = nothing to show. */
-    private fun showText(t: String, st: Station) {
+    private fun Worker.showText(t: String, st: Station) {
         val text = t.map { if (it < ' ') ' ' else it }.joinToString("").replace(Regex("\\s+"), " ").trim()
         // logcat only, not the diagnostics file: the songs heard, with times, are a listening history, and on Android 10
         // other apps with storage permission can read the app's external files folder
         if (text.isNotEmpty()) events.logcatOnly(TAG, "DLS: $text")
-        _state.update { it.copy(nowPlaying = if (text.isEmpty()) null else DlsParser.parse(text, st.key.ecc, st.key.sid, st.label)) }
+        updateState { it.copy(nowPlaying = if (text.isEmpty()) null else DlsParser.parse(text, st.key.ecc, st.key.sid, st.label)) }
     }
 
     /** A slide, checked from its header before anything decodes it: a small file can declare 16000x16000 (1 GB). */
-    private fun showSlide(body: ByteArray) {
+    private fun Worker.showSlide(body: ByteArray) {
         val info = ImageSniff.info(body)
         // stations repeat their slides (a carousel): the same picture again changes nothing on screen
-        if (info != null && info.width <= MAX_SLIDE_PX && info.height <= MAX_SLIDE_PX) _state.update { if (it.slide?.contentEquals(body) == true) it else it.copy(slide = body) }
+        if (info != null && info.width <= MAX_SLIDE_PX && info.height <= MAX_SLIDE_PX) updateState { if (it.slide?.contentEquals(body) == true) it else it.copy(slide = body) }
         else events.w(TAG, "slide dropped: ${info?.let { "${it.width}x${it.height} ${it.mime}" } ?: "not a JPEG/PNG"}")
     }
 
     /** Show [st] with a problem instead of playing it. */
-    private fun problemOnly(st: Station, msg: String) {
+    private fun Worker.problemOnly(st: Station, msg: String) {
         status(msg)
-        _state.update { it.copy(current = st, playing = false, tuning = false, problem = msg, nowPlaying = null, slide = null) }
+        updateState { it.copy(current = st, playing = false, tuning = false, problem = msg, nowPlaying = null, slide = null) }
     }
 
     /**
@@ -266,7 +525,7 @@ class DabEngine(
      * finished audio, text and slides; we store its stations and show and play what it sends. No FIC here, so no
      * announcements, no learned alternatives and no ECC (guessed from the country, see [EccGuess]).
      */
-    private inner class ModuleSession(open: (ModuleListener) -> ModuleTuner, private val player: AudioOut) : RadioSession, ModuleListener {
+    private inner class ModuleSession(private val worker: Worker, open: (ModuleListener) -> ModuleTuner, private val player: AudioOut) : RadioSession, ModuleListener {
         private val m = open(this)
         override val description get() = m.description
         @Volatile private var station: Station? = null
@@ -276,22 +535,22 @@ class DabEngine(
         // through (one arriving late would start a new audio worker playing the old station)
         override fun onPcm(data: ByteArray, sampleRate: Int, channels: Int) =
             synchronized(audioLock) { if (station != null) player.feedPcm(data, sampleRate, channels) }
-        override fun onText(text: String) { station?.let { showText(text, it) } }
-        override fun onSlide(bytes: ByteArray) { if (station != null) showSlide(bytes) }
+        override fun onText(text: String) { station?.let { worker.showText(text, it) } }
+        override fun onSlide(bytes: ByteArray) { if (station != null) worker.showSlide(bytes) }
         override fun onStarted() {
             // also after an earlier "can't find" for the provisional select: the module found it after all
-            station?.let { st -> _state.update { it.copy(tuning = false, playing = true, problem = null) }; status("Playing ${st.label} (${st.ensemble.channel})") }
+            station?.let { st -> worker.updateState { it.copy(tuning = false, playing = true, problem = null) }; worker.status("Playing ${st.label} (${st.ensemble.channel})") }
         }
-        override fun onServiceNotFound() { station?.let { problemOnly(it, "The dongle can't find this station: scan again") } }
+        override fun onServiceNotFound() { station?.let { worker.problemOnly(it, "The dongle can't find this station: scan again") } }
 
         override fun scan() {
             stopAudio(); focus.abandon()
-            _state.update { it.copy(scan = ScanProgress("", 0, 100, 0, 0)) }
+            worker.updateState { it.copy(scan = ScanProgress("", 0, 100, 0, 0)) }
             val list = try {
                 // the module scans by itself and can't be interrupted; its progress is a percentage
-                m.scan({ p, n -> _state.update { it.copy(scan = ScanProgress("$p %", p, 100, 0, n)) } })
+                m.scan({ p, n -> worker.updateState { it.copy(scan = ScanProgress("$p %", p, 100, 0, n)) } })
             } catch (e: IOException) {
-                _state.update { it.copy(scan = null) }; status("Scan failed: ${e.message}"); return
+                worker.updateState { it.copy(scan = null) }; worker.status("Scan failed: ${e.message}"); return
             }
             val country = Locale.getDefault().country
             val found = list.groupBy { it.freqIdx }.map { (fi, svcs) ->
@@ -300,28 +559,29 @@ class DabEngine(
                     svcs.distinctBy { it.sid }.map { StoredService(ServiceKey(EccGuess.ecc(it.sid, country), it.sid), it.label, it.cid, 0, MODULE_ASCTY) })
             }
             store.applyScan(found, Frames.BAND3.map { it.first }.toSet())
-            _state.update { it.copy(scan = null) }
-            status("Scan done: ${found.size} ensembles, ${found.sumOf { it.services.size }} stations")
+            worker.updateState { it.copy(scan = null) }
+            worker.status("Scan done: ${found.size} ensembles, ${found.sumOf { it.services.size }} stations")
         }
 
         override fun play(key: ServiceKey) {
-            val st = store.state.value.station(key) ?: return status("Station not found, please scan")
+            val st = store.state.value.station(key) ?: return worker.status("Station not found, please scan")
             val fi = Frames.BAND3.indexOfFirst { it.second == st.ensemble.freqKhz }
-            if (st.ensemble.eid < MODULE_EID || fi < 0) return problemOnly(st, "Scanned with another dongle: scan again with this one")
+            if (st.ensemble.eid < MODULE_EID || fi < 0) return worker.problemOnly(st, "Scanned with another dongle: scan again with this one")
             stopAudio()
-            _state.update { it.copy(current = st, nowPlaying = null, slide = null, problem = null, tuning = true, reception = Reception.GOOD, following = null) }
-            if (!requestFocus(player)) return problemOnly(st, "Audio focus denied")
+            worker.updateState { it.copy(current = st, nowPlaying = null, slide = null, problem = null, tuning = true, reception = Reception.GOOD, following = null) }
+            if (!worker.requestFocus(player)) return worker.problemOnly(st, "Audio focus denied")
             store.played(key)
             station = st
-            status("Tuning ${st.label}…")
+            worker.status("Tuning ${st.label}…")
             m.play(ModuleService(fi, st.ensemble.freqKhz, st.ensemble.channel, st.key.sid, st.service.subchannel, st.label, st.ensemble.label, 0),
                 serviceFollowing = followStation())
-            _state.update { it.copy(playing = true) }
+            worker.updateState { it.copy(playing = true) }
             // until paused or replaced: keep signal, reception and following current (the module reports ~continuously)
+            val commands = worker.commands
             while (true) {
                 when (val c = commands.poll(500, TimeUnit.MILLISECONDS)) {
                     null, Cmd.SkipAnnouncement -> Unit
-                    Cmd.Pause -> { stopAudio(); focus.abandon(); status("Paused"); return }
+                    Cmd.Pause -> { stopAudio(); focus.abandon(); worker.status("Paused"); return }
                     else -> { commands.offerFirst(c); return }
                 }
                 // the module answers continuously while alive: a long silence is a dead link (a brown-out without
@@ -332,7 +592,7 @@ class DabEngine(
                 val following = if (m.following) st.ensemble.channel else null
                 val prev = _state.value
                 if (prev.signalBars != (sr?.bars ?: 0) || prev.reception != r || prev.following != following)
-                    _state.update { it.copy(signalBars = sr?.bars ?: 0, reception = r, following = following) }
+                    worker.updateState { it.copy(signalBars = sr?.bars ?: 0, reception = r, following = following) }
             }
         }
 
@@ -340,7 +600,7 @@ class DabEngine(
             synchronized(audioLock) { station = null }
             m.stop()
             player.release()
-            _state.update { it.copy(playing = false) }
+            worker.updateState { it.copy(playing = false) }
         }
 
         override fun close() = m.close()
@@ -358,23 +618,26 @@ class DabEngine(
     @Volatile private var focusLevel = 1f        // what audio focus allows now (a call: 0, navigation: ducked)
 
     /** Audio focus for [player]: a call silences it, navigation ducks it, another media app pauses the radio. */
-    private fun requestFocus(player: AudioOut): Boolean {
+    private fun Worker.requestFocus(player: AudioOut): Boolean {
         val ok = focus.request { c ->
-            focusLevel = when (c) {
-                FocusChange.LOST -> { pause(); 1f }                  // another media app took over
-                FocusChange.SILENCE -> 0f                            // phone call, voice assistant
-                FocusChange.DUCK -> DUCK_LEVEL                       // navigation prompt
-                FocusChange.RESTORE -> 1f
+            ifCurrent {
+                focusLevel = when (c) {
+                    FocusChange.LOST -> { commands.offer(Cmd.Pause); 1f } // another media app took over
+                    FocusChange.SILENCE -> 0f                            // phone call, voice assistant
+                    FocusChange.DUCK -> DUCK_LEVEL                       // navigation prompt
+                    FocusChange.RESTORE -> 1f
+                }
+                player.setLevel(focusLevel)
+                events.i(TAG, "audio focus: $c")
             }
-            player.setLevel(focusLevel)
-            events.i(TAG, "audio focus: $c")
         }
         if (ok) player.setLevel(focusLevel)                         // e.g. a station change during a call stays silent
         return ok
     }
 
     /** A dongle that hands over the raw ensemble (C100 family): tuning, FIC, decoding and following are ours. */
-    private inner class Session(private val d: RawTuner, private val player: AudioOut) : RadioSession {
+    private inner class Session(private val worker: Worker, private val d: RawTuner, private val player: AudioOut) : RadioSession {
+        private val commands get() = worker.commands
         override val description get() = d.description
         override fun close() = d.close()
         private var tunedKhz: Int? = null
@@ -382,7 +645,7 @@ class DabEngine(
         private fun tune(khz: Int, retries: Boolean): Tuned {
             val t = d.tune(khz, retries)
             tunedKhz = if (t.locked) khz else null
-            if (t.locked) _state.update { it.copy(signalBars = t.bars) }
+            if (t.locked) worker.updateState { it.copy(signalBars = t.bars) }
             return t
         }
 
@@ -413,15 +676,15 @@ class DabEngine(
                 if (commands.peek() is Cmd.Play) break                  // the user picked a station: stop scanning
                 val (name, khz) = ch
                 tried += name
-                _state.update { it.copy(scan = ScanProgress(name, i + 1, total, found.size, found.sumOf { e -> e.services.size })) }
+                worker.updateState { it.copy(scan = ScanProgress(name, i + 1, total, found.size, found.sumOf { e -> e.services.size })) }
                 if (!tune(khz, retries = true).locked) continue
                 var fic = readFic()
                 if (fic.fibsOk == 0 && tune(khz, retries = false).locked) fic = readFic()   // lock without valid FIC: retry once
                 ensembleFrom(fic, name, khz)?.let { found += it }
             }
             store.applyScan(found, tried)
-            _state.update { it.copy(scan = null) }
-            status("Scan done: ${found.size} ensembles, ${found.sumOf { it.services.size }} stations")
+            worker.updateState { it.copy(scan = null) }
+            worker.status("Scan done: ${found.size} ensembles, ${found.sumOf { it.services.size }} stations")
         }
 
         /** The ensemble a FIC read describes, with its audio services (as the scan stores it); null if none. */
@@ -450,32 +713,32 @@ class DabEngine(
         private fun dropAnnouncement() {
             val back = taReturn ?: return
             taReturn = null; taCluster = -1
-            _state.update { it.copy(announcement = null, current = back) }
+            worker.updateState { it.copy(announcement = null, current = back) }
         }
 
         private fun stopAudio() {
             if (playingKey != null) { d.stopAudio(); playingKey = null }
             player.release()
-            _state.update { it.copy(playing = false) }
+            worker.updateState { it.copy(playing = false) }
         }
 
         override fun play(key: ServiceKey) {
-            val st = store.state.value.station(key) ?: return status("Station not found, please scan")
-            if (st.ensemble.eid >= MODULE_EID) return problemOnly(st, "Scanned with another dongle: scan again with this one")
+            val st = store.state.value.station(key) ?: return worker.status("Station not found, please scan")
+            if (st.ensemble.eid >= MODULE_EID) return worker.problemOnly(st, "Scanned with another dongle: scan again with this one")
             stopAudio()
-            _state.update { it.copy(current = st, nowPlaying = null, slide = null, problem = null, tuning = true, reception = Reception.GOOD, following = null) }
-            fun problem(msg: String) { status(msg); _state.update { it.copy(tuning = false, problem = msg) } }
+            worker.updateState { it.copy(current = st, nowPlaying = null, slide = null, problem = null, tuning = true, reception = Reception.GOOD, following = null) }
+            fun problem(msg: String) { worker.status(msg); worker.updateState { it.copy(tuning = false, problem = msg) } }
             // ASCTy (FIG 0/2): 0 = DAB, MPEG Layer II; 63 = DAB+, HE-AAC. Anything else isn't audio we know.
             if (st.service.ascty != 0 && st.service.ascty != 63) return problem("This station's audio format is not supported")
             if (st.service.bitrateKbps !in SuperframeDecoder.MIN_KBPS..SuperframeDecoder.MAX_KBPS) return problem("This station can't be played")
             if (tunedKhz != st.ensemble.freqKhz) {
-                status("Tuning ${st.ensemble.channel}…")
+                worker.status("Tuning ${st.ensemble.channel}…")
                 // no lock (an underground car park at start-up): don't give up, stream() keeps retrying and following
                 tune(st.ensemble.freqKhz, retries = true)
             }
-            if (!requestFocus(player)) return problem("Audio focus denied")
+            if (!worker.requestFocus(player)) return problem("Audio focus denied")
             store.played(key)
-            taReturn = null; taCluster = -1; _state.update { it.copy(announcement = null) }
+            taReturn = null; taCluster = -1; worker.updateState { it.copy(announcement = null) }
             var cur: Station = st
             while (true) cur = stream(cur) ?: return             // following hands over to the same station elsewhere
         }
@@ -493,11 +756,11 @@ class DabEngine(
             if (nextFollowAt == 0L) nextFollowAt = System.currentTimeMillis() + timings.followAfterMs
             while (tunedKhz != st.ensemble.freqKhz) {
                 if (tune(st.ensemble.freqKhz, retries = false).locked) break
-                _state.update { it.copy(current = if (taReturn == null) st else it.current, reception = Reception.LOST,
+                worker.updateState { it.copy(current = if (taReturn == null) st else it.current, reception = Reception.LOST,
                     signalBars = 0, playing = true, tuning = false) }
                 when (val c = commands.poll(timings.relockEveryMs, TimeUnit.MILLISECONDS)) {
                     null, Cmd.SkipAnnouncement -> Unit
-                    Cmd.Pause -> { pauseStream(); focus.abandon(); dropAnnouncement(); _state.update { it.copy(playing = false) }; status("Paused"); return null }
+                    Cmd.Pause -> { pauseStream(); focus.abandon(); dropAnnouncement(); worker.updateState { it.copy(playing = false) }; worker.status("Paused"); return null }
                     else -> { commands.offerFirst(c); return null }            // keep the order: it's next
                 }
                 if (followStation() && System.currentTimeMillis() >= nextFollowAt) {
@@ -508,9 +771,9 @@ class DabEngine(
             d.startAudio(st.service.subchannel, st.service.bitrateKbps)
             playingKey = key
             // a different station than shown (an announcement, following): its predecessor's text and slide must go
-            _state.update { it.copy(current = st, playing = true, tuning = false, following = null,
+            worker.updateState { it.copy(current = st, playing = true, tuning = false, following = null,
                 nowPlaying = if (it.current?.key == st.key) it.nowPlaying else null, slide = if (it.current?.key == st.key) it.slide else null) }
-            status("Playing ${st.label} (${st.ensemble.channel})")
+            worker.status("Playing ${st.label} (${st.ensemble.channel})")
             val dec = SuperframeDecoder(st.service.bitrateKbps)
             // DAB (MP2): Layer II frames straight in the sub-channel, PAD at each frame's end (untested on air: none in NL)
             val framer = if (st.service.ascty == 0) Mp2Framer() else null
@@ -518,8 +781,8 @@ class DabEngine(
             fun good() = if (framer != null) mp2Frames else dec.ausOk
             fun bad() = if (framer != null) framer.resyncs + mp2Bad else dec.ausBad
             val pad = PadDecoder(
-                onDls = { t -> showText(t, st) },
-                onSlide = { s -> showSlide(s.body) },
+                onDls = { t -> worker.showText(t, st) },
+                onSlide = { s -> worker.showSlide(s.body) },
             )
             val monitor = ReceptionMonitor().apply { start(System.currentTimeMillis()) }
             var checkAt = 0L; var diagAt = 0L; var diag = IntArray(4); var diagBytes = 0
@@ -532,7 +795,7 @@ class DabEngine(
             while (true) {
                 val next = commands.poll(0, TimeUnit.MILLISECONDS)
                 if (next != null) {
-                    if (next is Cmd.Pause) { stopAudio(); focus.abandon(); dropAnnouncement(); status("Paused"); return null }
+                    if (next is Cmd.Pause) { stopAudio(); focus.abandon(); dropAnnouncement(); worker.status("Paused"); return null }
                     if (next is Cmd.SkipAnnouncement) {
                         if (taReturn != null) { watcher.skip(taCluster); return endAnnouncement("skipped") }
                         continue
@@ -554,7 +817,7 @@ class DabEngine(
                     if (r != prev.reception || bars != prev.signalBars) {
                         if (r != prev.reception) events.i(TAG, "reception ${prev.reception} -> $r (sig $sig)")
                         if (r == Reception.LOST && prev.reception != Reception.LOST) pad.resetPartial()
-                        _state.update { it.copy(reception = r, signalBars = bars) }
+                        worker.updateState { it.copy(reception = r, signalBars = bars) }
                     }
                     // every 30 s while playing, also when all is well: the drive's signal profile, for calibrating the bars
                     if (now - summaryAt >= 30_000) {
@@ -572,13 +835,13 @@ class DabEngine(
                     // announcements (EN 300 401 §8.1.6): alarm always, traffic when the setting is on
                     val wanted = Announcement.ALARM or (if (trafficAnnouncements()) Announcement.TRAFFIC else 0)
                     val ta = watcher.supports(ficLive, base.key.sid, Announcement.TRAFFIC)
-                    if (ta != _state.value.taSupported) _state.update { it.copy(taSupported = ta) }
+                    if (ta != _state.value.taSupported) worker.updateState { it.copy(taSupported = ta) }
                     val act = watcher.update(now, ficLive, base.key.sid, base.service.subchannel, wanted)
                     if (taReturn == null && act != null) announcementStation(base, act.subchannel)?.let { src ->
                         events.i(TAG, "announcement (flags ${act.flags}) in cluster ${act.cluster}: ${base.label} -> ${src.label}")
                         pauseStream()
                         taReturn = base; taCluster = act.cluster
-                        _state.update { it.copy(announcement = AnnouncementInfo(act.flags, src.label, base.key)) }
+                        worker.updateState { it.copy(announcement = AnnouncementInfo(act.flags, src.label, base.key)) }
                         return src
                     }
                     if (taReturn != null && act?.cluster != taCluster) return endAnnouncement("over")
@@ -639,7 +902,7 @@ class DabEngine(
             events.i(TAG, "announcement $why: back to ${back.label}")
             pauseStream()
             taReturn = null; taCluster = -1
-            _state.update { it.copy(announcement = null) }
+            worker.updateState { it.copy(announcement = null) }
             return back
         }
 
@@ -685,7 +948,7 @@ class DabEngine(
             for (khz in cands) {
                 if (commands.peek() != null) break
                 val ch = channelName(khz)
-                _state.update { it.copy(following = ch) }
+                worker.updateState { it.copy(following = ch) }
                 events.i(TAG, "following ${st.label}: trying $ch")
                 val ens = try {
                     if (!tune(khz, retries = false).locked) continue
@@ -693,10 +956,10 @@ class DabEngine(
                 } catch (e: java.io.IOException) { events.w(TAG, "following: $ch failed: ${e.message}"); continue }
                 val svc = ens.services.firstOrNull { it.key == st.key } ?: continue
                 events.i(TAG, "following ${st.label}: continuing on $ch (${ens.label})")
-                _state.update { it.copy(following = null) }
+                worker.updateState { it.copy(following = null) }
                 return Station(svc, ens.copy(lastSeen = System.currentTimeMillis()))
             }
-            _state.update { it.copy(following = null) }
+            worker.updateState { it.copy(following = null) }
             events.i(TAG, "following ${st.label}: no alternative receivable, back to ${st.ensemble.channel}")
             runCatching { tune(own, retries = false) }
             return st
@@ -707,6 +970,8 @@ class DabEngine(
 
     private companion object {
         const val TAG = "DabEngine"
+        const val BUILT_IN_ECC = 0x100 // synthetic service key; the firmware does not expose a broadcast ECC or SId
+        const val BUILT_IN_POLL_MS = 100
         /** Ensembles from a module's scan: a synthetic id per channel, above every real (16-bit) ensemble id. */
         const val MODULE_EID = 0x10000
         /** Module stations: the module decodes, so no audio type from the FIC. */
