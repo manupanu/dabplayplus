@@ -14,9 +14,8 @@ agreed but not built yet is marked **planned**.
   space they get; the side-panel layout falls back to the bar where the screens next to it would be under 480 dp wide.
 - **Offline first**: DAB reception needs no internet. Station logos are downloaded when online and cached; nothing
   breaks without them.
-- **USB builds use no native code**: one APK for every ABI and no GPL dependencies. AAC goes through the platform's
-  MediaCodec; MP2 through our own Layer II decoder. The optional Jancar build uses its firmware's ARMv7 UART library
-  as a local build input; this repository does not include that binary.
+- **USB tuner drivers use no native code**. AAC goes through the platform's MediaCodec; MP2 through our own Layer II
+  decoder. The fork's APK contains the firmware's ARMv7 UART library for the Jancar input only.
 - Budget hardware: one cached background layer instead of four full-screen paints, a baseline profile shipped in the
   APK, decoding well under 1 % of a core (findings.md, "Performance on head-unit hardware").
 

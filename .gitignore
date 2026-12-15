@@ -2,6 +2,7 @@ vendor/
 decompiled/
 *.apk
 *.so
+!/android/app/src/main/jniLibs/armeabi-v7a/libDabPro.so
 .venv/
 # testing material (recordings, decoded audio, USB transfer logs): local only, never commit
 captures/*

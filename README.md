@@ -60,15 +60,8 @@ and app-managed traffic announcements are not available with this source. Playba
 The head unit still controls audio routing, including what happens when CarPlay plays audio. Switch the tuner setting
 back to USB to release the tuner before opening stock DABPro; close DABPro before switching back to Jancar.
 
-The ARMv7 serial library comes from **your unit's DABPro APK**, not this repository. Before building a Jancar APK,
-extract it into the standard Android JNI directory from the repository root:
-
-```sh
-jni=android/app/src/main/jniLibs/armeabi-v7a
-mkdir -p "$jni" && unzip -jo /path/to/DABPro.apk lib/armeabi-v7a/libDabPro.so -d "$jni"
-```
-
-A build without this file still supports USB dongles. Use the Jancar build on the 32-bit unit only; no root,
+This fork includes the stock DABPro ARMv7 serial library (`libDabPro.so`), so the normal Android build packages it
+without a separate extraction step. The Jancar input is for the 32-bit head unit; USB support is unchanged. No root,
 firmware changes, or permission workarounds are needed on the reference firmware.
 
 ### Supported dongles
@@ -127,11 +120,11 @@ See [android/README.md](android/README.md) for the emulator setup with USB passt
 - [docs/design-notes.md](docs/design-notes.md): UI decisions.
 - `tools/`: the Python proof of concept, the reference implementation.
 
-The dongle protocol was reverse engineered for interoperability. This repository contains no vendor apps or
-binaries. Station names and logos shown belong to their broadcasters.
+The dongle protocol was reverse engineered for interoperability. No vendor APKs are included. Station names and logos
+shown belong to their broadcasters.
 
 ## Licence
 
 [MIT](LICENSE). Third-party parts keep their own licences: the Inter font (SIL Open Font License,
 `android/app/src/main/assets/licenses/Inter-OFL.txt`), Phosphor icons (MIT), OkHttp and AndroidX/Media3 (Apache 2.0),
-dnsjava (BSD).
+and dnsjava (BSD). Jancar's `libDabPro.so` is a vendor binary, not covered by this project's MIT licence.
